@@ -1,0 +1,719 @@
+diff --git a/Makefile b/Makefile
+index 62fd0f8..0767c34 100644
+--- a/Makefile
++++ b/Makefile
+@@ -139,6 +139,8 @@ UPROGS=\
+ 	$U/_grind\
+ 	$U/_wc\
+ 	$U/_zombie\
++	$U/_dummyproc\
++    $U/_testprocinfo\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/defs.h b/kernel/defs.h
+index d1b6bb9..c7b295d 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -8,6 +8,7 @@ struct spinlock;
+ struct sleeplock;
+ struct stat;
+ struct superblock;
++struct pstat;
+ 
+ // bio.c
+ void            binit(void);
+@@ -106,6 +107,10 @@ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
++int             settickets(int);
++int             getpinfo(struct pstat*);
++void            update_time(void);
++void            proc_tick(struct proc*);
+ 
+ // swtch.S
+ void            swtch(struct context*, struct context*);
+diff --git a/kernel/param.h b/kernel/param.h
+index 6624bff..92fce9d 100644
+--- a/kernel/param.h
++++ b/kernel/param.h
+@@ -11,3 +11,7 @@
+ #define NBUF         (MAXOPBLOCKS*3)  // size of disk block cache
+ #define FSSIZE       2000  // size of file system in blocks
+ #define MAXPATH      128   // maximum file path name
++#define TIME_LIMIT_0 2   // time slice (ticks) for queue 0
++#define TIME_LIMIT_1 4   // time slice (ticks) for queue 1
++#define WAIT_THRESH  6   // ticks waited before aging promotes to queue 0
++#define DEFAULT_TICKETS 10  // default ticket count
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 58a8a0b..76d8ebb 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -5,6 +5,30 @@
+ #include "spinlock.h"
+ #include "proc.h"
+ #include "defs.h"
++#include "pstat.h"
++
++static uint64 rng_state = 88172645463325252ULL;
++static struct spinlock rng_lock;
++
++static uint64
++xorshift64(void)
++{
++  acquire(&rng_lock);
++  uint64 x = rng_state;
++  x ^= x << 13;
++  x ^= x >> 7;
++  x ^= x << 17;
++  rng_state = x;
++  release(&rng_lock);
++  return x;
++}
++
++static int
++rand_range(int n)
++{
++  if(n <= 0) return 1;
++  return (int)(xorshift64() % (uint64)n) + 1;
++}
+ 
+ struct cpu cpus[NCPU];
+ 
+@@ -51,6 +75,7 @@ procinit(void)
+   
+   initlock(&pid_lock, "nextpid");
+   initlock(&wait_lock, "wait_lock");
++  initlock(&rng_lock, "rng_lock");
+   for(p = proc; p < &proc[NPROC]; p++) {
+       initlock(&p->lock, "proc");
+       p->state = UNUSED;
+@@ -125,6 +150,17 @@ found:
+   p->pid = allocpid();
+   p->state = USED;
+ 
++  p->in_queue = 0;
++  p->tickets_original = DEFAULT_TICKETS;
++  p->tickets_current  = DEFAULT_TICKETS;
++  p->ticks_in_turn = 0;
++  p->wait_ticks = 0;
++  p->times_scheduled = 0;
++  p->running_time = 0;
++  p->waiting_time = 0;
++  p->queue_ticks[0] = 0;
++  p->queue_ticks[1] = 0;
++
+   // Allocate a trapframe page.
+   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+     freeproc(p);
+@@ -318,6 +354,13 @@ fork(void)
+   np->parent = p;
+   release(&wait_lock);
+ 
++  np->tickets_original = p->tickets_original;
++  np->tickets_current  = p->tickets_original;
++  np->in_queue = 0;
++  np->ticks_in_turn = 0;
++  np->wait_ticks = 0;
++
++
+   acquire(&np->lock);
+   np->state = RUNNABLE;
+   release(&np->lock);
+@@ -434,6 +477,78 @@ wait(uint64 addr)
+   }
+ }
+ 
++
++
++
++static int print_logs = 1;
++
++static void
++log_demo(struct proc *p, int ran_ticks)
++{
++  if(print_logs)
++    printf("\x1b[31mDEMO: Process %d (%s) ran for %d time ticks, demoted to queue %d\x1b[0m\n",
++           p->pid, p->name, ran_ticks, p->in_queue);
++}
++
++static void
++log_promo(struct proc *p, int ran_ticks)
++{
++  if(print_logs)
++    printf("\x1b[32mPROMO: Process %d (%s) ran for %d time ticks, promoted to queue %d\x1b[0m\n",
++           p->pid, p->name, ran_ticks, p->in_queue);
++}
++
++static void
++log_boost(struct proc *p, int waited_ticks)
++{
++  if(print_logs)
++    printf("\x1b[33mBOOST: Process %d (%s) waited for %d ticks, promoted to queue %d\x1b[0m\n",
++           p->pid, p->name, waited_ticks, p->in_queue);
++}
++
++static void
++log_lottery(struct proc *p)
++{
++  if(print_logs)
++    printf("\x1b[36mLOTTERY: Process %d (%s) won in queue 0 with tickets %d\x1b[0m\n",
++           p->pid, p->name, p->tickets_current);
++}
++
++void
++proc_tick(struct proc *p)
++{
++  acquire(&p->lock);
++  p->ticks_in_turn++;
++  p->queue_ticks[p->in_queue]++;
++  int limit = (p->in_queue == 0) ? TIME_LIMIT_0 : TIME_LIMIT_1;
++  if(p->ticks_in_turn >= limit){
++    if(p->in_queue == 0)
++      p->in_queue = 1;
++    log_demo(p, p->ticks_in_turn);
++    p->ticks_in_turn = 0;
++    release(&p->lock);
++    yield();
++  } else {
++    release(&p->lock);
++  }
++}
++
++static void
++run_proc(struct cpu *c, struct proc *p)
++{
++  // p->lock is already held by caller
++  p->state = RUNNING;
++  p->times_scheduled++;
++  p->ticks_in_turn = 0;
++  p->wait_ticks = 0;
++  c->proc = p;
++
++  swtch(&c->context, &p->context);
++
++  c->proc = 0;
++  release(&p->lock);
++}
++
+ // Per-CPU process scheduler.
+ // Each CPU calls scheduler() after setting itself up.
+ // Scheduler never returns.  It loops, doing:
+@@ -449,30 +564,114 @@ scheduler(void)
+ 
+   c->proc = 0;
+   for(;;){
+-    // The most recent process to run may have had interrupts
+-    // turned off; enable them to avoid a deadlock if all
+-    // processes are waiting.
+     intr_on();
+ 
+-    for(p = proc; p < &proc[NPROC]; p++) {
++    int found = 0;
++
++    // Aging pass: promote anyone in queue 1 waiting too long
++    for(p = proc; p < &proc[NPROC]; p++){
+       acquire(&p->lock);
+-      if(p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
+-        p->state = RUNNING;
+-        c->proc = p;
+-        swtch(&c->context, &p->context);
+-
+-        // Process is done running for now.
+-        // It should have changed its p->state before coming back.
+-        c->proc = 0;
++      if(p->state == RUNNABLE && p->in_queue == 1 && p->wait_ticks > WAIT_THRESH){
++        int waited = p->wait_ticks;
++        p->in_queue = 0;
++        p->wait_ticks = 0;
++        p->ticks_in_turn = 0;
++        log_boost(p, waited);
+       }
+       release(&p->lock);
+     }
++
++    // Queue 0: lottery scheduling
++    int total_tickets = 0;
++    for(p = proc; p < &proc[NPROC]; p++){
++      acquire(&p->lock);
++      if(p->state == RUNNABLE && p->in_queue == 0)
++        total_tickets += p->tickets_current;
++      release(&p->lock);
++    }
++
++    if(total_tickets > 0){
++      int r = rand_range(total_tickets);
++      int running_sum = 0;
++      struct proc *winner = 0;
++
++      for(p = proc; p < &proc[NPROC]; p++){
++        acquire(&p->lock);
++        if(p->state == RUNNABLE && p->in_queue == 0 && p->tickets_current > 0){
++          running_sum += p->tickets_current;
++          if(running_sum >= r){
++            winner = p;
++            release(&p->lock);
++            break;
++          }
++        }
++        release(&p->lock);
++      }
++
++      if(winner){
++        p = winner;
++        acquire(&p->lock);
++        if(p->state == RUNNABLE){
++          log_lottery(p);
++          p->tickets_current--;
++
++          // check if anyone in queue 0 still has tickets left
++          int any_left = 0;
++          if(p->tickets_current > 0)
++            any_left = 1;
++
++          struct proc *q;
++          for(q = proc; q < &proc[NPROC]; q++){
++            if(q == p) continue;
++            acquire(&q->lock);
++            if(q->state == RUNNABLE && q->in_queue == 0 && q->tickets_current > 0)
++              any_left = 1;
++            release(&q->lock);
++          }
++
++          if(!any_left){
++            // reset p's own tickets directly - we already hold its lock
++            p->tickets_current = p->tickets_original;
++
++            for(q = proc; q < &proc[NPROC]; q++){
++              if(q == p) continue;
++              acquire(&q->lock);
++              if(q->in_queue == 0)
++                q->tickets_current = q->tickets_original;
++              release(&q->lock);
++            }
++          }
++
++          run_proc(c, p);
++          found = 1;
++        } else {
++          release(&p->lock);
++        }
++      }
++    }
++
++    // Queue 1: round robin (only if queue 0 had nothing)
++    if(!found){
++      for(p = proc; p < &proc[NPROC]; p++){
++        acquire(&p->lock);
++        if(p->state == RUNNABLE && p->in_queue == 1){
++          run_proc(c, p);
++          found = 1;
++          break;
++        }
++        release(&p->lock);
++      }
++    }
++
++    if(!found){
++      // nothing runnable anywhere - idle
++      asm volatile("wfi");
++    }
+   }
+ }
+ 
++
++
+ // Switch to scheduler.  Must hold only p->lock
+ // and have changed proc->state. Saves and restores
+ // intena because intena is a property of this
+@@ -541,29 +740,34 @@ void
+ sleep(void *chan, struct spinlock *lk)
+ {
+   struct proc *p = myproc();
+-  
+-  // Must acquire p->lock in order to
+-  // change p->state and then call sched.
+-  // Once we hold p->lock, we can be
+-  // guaranteed that we won't miss any wakeup
+-  // (wakeup locks p->lock),
+-  // so it's okay to release lk.
+ 
+-  acquire(&p->lock);  //DOC: sleeplock1
+-  release(lk);
++  if(lk != &p->lock){
++    acquire(&p->lock);
++    release(lk);
++  }
++
++  // --- voluntary promotion ---
++  if(p->ticks_in_turn < ((p->in_queue == 0) ? TIME_LIMIT_0 : TIME_LIMIT_1)){
++    if(p->in_queue == 1){
++      p->in_queue = 0;
++    }
++    // if already in queue 0, it just stays (can't go higher)
++    p->running_time++;
++    log_promo(p, p->ticks_in_turn);
++  }
++  p->ticks_in_turn = 0;
+ 
+-  // Go to sleep.
+   p->chan = chan;
+   p->state = SLEEPING;
+ 
+   sched();
+ 
+-  // Tidy up.
+   p->chan = 0;
+ 
+-  // Reacquire original lock.
+-  release(&p->lock);
+-  acquire(lk);
++  if(lk != &p->lock){
++    release(&p->lock);
++    acquire(lk);
++  }
+ }
+ 
+ // Wake up all processes sleeping on chan.
+@@ -686,3 +890,57 @@ procdump(void)
+     printf("\n");
+   }
+ }
++
++int
++settickets(int number)
++{
++  struct proc *p = myproc();
++  if(number < 1){
++    acquire(&p->lock);
++    p->tickets_original = DEFAULT_TICKETS;
++    p->tickets_current  = DEFAULT_TICKETS;
++    release(&p->lock);
++    return -1;
++  }
++  acquire(&p->lock);
++  p->tickets_original = number;
++  p->tickets_current  = number;
++  release(&p->lock);
++  return 0;
++}
++
++int
++getpinfo(struct pstat *ps)
++{
++  struct pstat kps;
++  struct proc *p;
++  int i = 0;
++
++  if(ps == 0)
++    return -1;
++
++  memset(&kps, 0, sizeof(kps));
++
++  for(p = proc; p < &proc[NPROC]; p++){
++    acquire(&p->lock);
++    if(i < NPROC){
++      kps.pid[i] = p->pid;
++      kps.inuse[i] = (p->state == RUNNING) ? 1 : 0;
++      kps.inQ[i] = p->in_queue;
++      kps.waiting_time[i] = p->waiting_time;
++      kps.running_time[i] = p->running_time;
++      kps.times_scheduled[i] = p->times_scheduled;
++      kps.tickets_original[i] = p->tickets_original;
++      kps.tickets_current[i] = p->tickets_current;
++      kps.queue_ticks[i][0] = p->queue_ticks[0];
++      kps.queue_ticks[i][1] = p->queue_ticks[1];
++    }
++    release(&p->lock);
++    i++;
++  }
++
++  if(copyout(myproc()->pagetable, (uint64)ps, (char*)&kps, sizeof(kps)) < 0)
++    return -1;
++
++  return 0;
++}
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..0ca19a6 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,4 +104,17 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++
++  // Offline
++  int in_queue;             // 0 or 1: which queue the process currently sits in
++  int tickets_original;     // tickets assigned at creation / via settickets
++  int tickets_current;      // tickets currently held (decremented on each win)
++  int ticks_in_turn;        // ticks consumed in the *current* scheduling turn
++  int wait_ticks;           // consecutive ticks spent RUNNABLE (for aging)
++  int times_scheduled;      // total times scheduled
++  int running_time;         // times scheduled before slice was fully used
++  int waiting_time;         // cumulative ticks spent waiting before being scheduled
++  uint queue_ticks[2];      // total ticks spent in queue 0 / queue 1
+ };
++
++extern struct proc proc[NPROC];
+diff --git a/kernel/pstat.h b/kernel/pstat.h
+new file mode 100644
+index 0000000..e2e808b
+--- /dev/null
++++ b/kernel/pstat.h
+@@ -0,0 +1,18 @@
++#ifndef _PSTAT_H_
++#define _PSTAT_H_
++
++#include "param.h"
++
++struct pstat {
++  int pid[NPROC];              // process ID of each process
++  int inuse[NPROC];            // whether this proc slot is in use (1 or 0)
++  int inQ[NPROC];               // current queue of the process
++  int waiting_time[NPROC];      // ticks spent waiting before being scheduled
++  int running_time[NPROC];      // times scheduled before time slice was used
++  int times_scheduled[NPROC];   // total times this process was scheduled
++  int tickets_original[NPROC];  // tickets originally assigned
++  int tickets_current[NPROC];   // tickets currently held
++  uint queue_ticks[NPROC][2];   // total ticks spent in each queue
++};
++
++#endif // _PSTAT_H_
+\ No newline at end of file
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index ed65409..6f86681 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,8 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_settickets(void);
++extern uint64 sys_getpinfo(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,6 +128,8 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_settickets] sys_settickets,
++[SYS_getpinfo]   sys_getpinfo,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index bc5f356..13e05a0 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,5 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_settickets 22
++#define SYS_getpinfo   23
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3b4d5bd..d646681 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -91,3 +91,19 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++uint64
++sys_settickets(void)
++{
++  int n;
++  argint(0, &n);
++  return settickets(n);
++}
++
++uint64
++sys_getpinfo(void)
++{
++  uint64 p;
++  argaddr(0, &p);
++  return getpinfo((struct pstat*)p);
++}
+\ No newline at end of file
+diff --git a/kernel/trap.c b/kernel/trap.c
+index f21fa26..08c3972 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -77,8 +77,11 @@ usertrap(void)
+     exit(-1);
+ 
+   // give up the CPU if this is a timer interrupt.
+-  if(which_dev == 2)
+-    yield();
++  if(which_dev == 2){
++    struct proc *p = myproc();
++    if(p)
++      proc_tick(p);
++  }
+ 
+   usertrapret();
+ }
+@@ -167,6 +170,16 @@ clockintr()
+   ticks++;
+   wakeup(&ticks);
+   release(&tickslock);
++
++  struct proc *p;
++  for(p = proc; p < &proc[NPROC]; p++){
++    acquire(&p->lock);
++    if(p->state == RUNNABLE){
++      p->wait_ticks++;
++      p->waiting_time++;
++    }
++    release(&p->lock);
++  }
+ }
+ 
+ // check if it's an external interrupt or software interrupt,
+diff --git a/user/dummyproc.c b/user/dummyproc.c
+new file mode 100644
+index 0000000..b3489fe
+--- /dev/null
++++ b/user/dummyproc.c
+@@ -0,0 +1,46 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++int
++main(int argc, char *argv[])
++{
++  if(argc != 3){
++    printf("Usage: dummyproc <tickets> <iterations>\n");
++    exit(1);
++  }
++
++  int tickets = atoi(argv[1]);
++  uint iterations = atoi(argv[2]);
++
++  if(settickets(tickets) < 0){
++    printf("settickets failed, using default\n");
++  }
++
++  int pid = fork();
++  if(pid < 0){
++    printf("fork failed\n");
++    exit(1);
++  }
++
++  if(pid == 0){
++    // child: does similar work but sleeps periodically to trigger PROMO
++    for(uint i = 0; i < iterations; i++){
++      volatile int x = i * i;
++      (void)x;
++      if(iterations > 10 && i % (iterations / 10) == 0){
++        sleep(1);   // voluntarily give up CPU -> triggers promotion
++      }
++    }
++    exit(0);
++  } else {
++    // parent: pure CPU-bound loop, never yields voluntarily
++    for(uint i = 0; i < iterations; i++){
++      volatile int x = i * i;
++      (void)x;
++    }
++    wait(0);
++  }
++
++  exit(0);
++}
+\ No newline at end of file
+diff --git a/user/testprocinfo.c b/user/testprocinfo.c
+new file mode 100644
+index 0000000..b2d507d
+--- /dev/null
++++ b/user/testprocinfo.c
+@@ -0,0 +1,31 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "kernel/param.h"
++#include "kernel/pstat.h"
++#include "user/user.h"
++
++int
++main(void)
++{
++  struct pstat ps;
++
++  if(getpinfo(&ps) < 0){
++    printf("getpinfo failed\n");
++    exit(1);
++  }
++
++  printf("PID  In Use  In Q  Waiting  Running  Times  Orig.  Curr.  q0     q1\n");
++  printf("                    time     time     sched. tix    tix    ticks  ticks\n");
++
++  for(int i = 0; i < NPROC; i++){
++    if(ps.pid[i] == 0)
++      continue;
++    printf("%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
++           ps.pid[i], ps.inuse[i], ps.inQ[i], ps.waiting_time[i],
++           ps.running_time[i], ps.times_scheduled[i],
++           ps.tickets_original[i], ps.tickets_current[i],
++           ps.queue_ticks[i][0], ps.queue_ticks[i][1]);
++  }
++
++  exit(0);
++}
+\ No newline at end of file
+diff --git a/user/user.h b/user/user.h
+index 04013ca..b000040 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -1,4 +1,5 @@
+ struct stat;
++struct pstat;
+ 
+ // system calls
+ int fork(void);
+@@ -22,6 +23,8 @@ int getpid(void);
+ char* sbrk(int);
+ int sleep(int);
+ int uptime(void);
++int settickets(int);
++int getpinfo(struct pstat*);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usertests.c b/user/usertests.c
+index 55debe7..bc0241a 100644
+--- a/user/usertests.c
++++ b/user/usertests.c
+@@ -241,7 +241,7 @@ copyinstr3(char *s)
+ // See if the kernel refuses to read/write user memory that the
+ // application doesn't have anymore, because it returned it.
+ void
+-rwsbrk()
++rwsbrk(char *s)
+ {
+   int fd, n;
+   
+@@ -2366,6 +2366,7 @@ fsfull()
+     close(fd);
+     if(total == 0)
+       break;
++    (void)fsblocks;
+   }
+ 
+   while(nfiles >= 0){
+diff --git a/user/usys.pl b/user/usys.pl
+index 01e426e..d2435c1 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -36,3 +36,5 @@ entry("getpid");
+ entry("sbrk");
+ entry("sleep");
+ entry("uptime");
++entry("settickets");
++entry("getpinfo");
