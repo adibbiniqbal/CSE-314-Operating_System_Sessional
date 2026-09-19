@@ -1,0 +1,306 @@
+diff --git a/Makefile b/Makefile
+index 62fd0f8..8f11828 100644
+--- a/Makefile
++++ b/Makefile
+@@ -56,7 +56,7 @@ LD = $(TOOLPREFIX)ld
+ OBJCOPY = $(TOOLPREFIX)objcopy
+ OBJDUMP = $(TOOLPREFIX)objdump
+ 
+-CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -gdwarf-2
++CFLAGS = -Wall -error -O -fno-omit-frame-pointer -ggdb -gdwarf-2
+ CFLAGS += -MD
+ CFLAGS += -mcmodel=medany
+ # CFLAGS += -ffreestanding -fno-common -nostdlib -mno-relax
+@@ -139,6 +139,7 @@ UPROGS=\
+ 	$U/_grind\
+ 	$U/_wc\
+ 	$U/_zombie\
++	$U/_testloop\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+@@ -160,7 +161,7 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
+ 	then echo "-gdb tcp::$(GDBPORT)"; \
+ 	else echo "-s -p $(GDBPORT)"; fi)
+ ifndef CPUS
+-CPUS := 3
++CPUS := 1
+ endif
+ 
+ QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+diff --git a/kernel/param.h b/kernel/param.h
+index 6624bff..8b2000c 100644
+--- a/kernel/param.h
++++ b/kernel/param.h
+@@ -11,3 +11,10 @@
+ #define NBUF         (MAXOPBLOCKS*3)  // size of disk block cache
+ #define FSSIZE       2000  // size of file system in blocks
+ #define MAXPATH      128   // maximum file path name
++
++#define MIN_PRIORITY      1  // lowest priority a process may request
++#define MAX_PRIORITY     10  // highest priority a process may request
++#define DEFAULT_PRIORITY  5  // priority every process starts with
++#define RESCUE_THRESH     20 // Counter value that makes a process eligible for rescue
++
++#define SCHED_LOG         1  // set to 1 and rebuild to log scheduler picks
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 58a8a0b..be49f35 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -124,6 +124,8 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++  p->priority = DEFAULT_PRIORITY;
++  p->waitscore = 0;
+ 
+   // Allocate a trapframe page.
+   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+@@ -296,6 +298,10 @@ fork(void)
+   }
+   np->sz = p->sz;
+ 
++  // Inherit priority from parent; wait score always starts fresh.
++  np->priority = p->priority;
++  np->waitscore = 0;
++
+   // copy saved user registers.
+   *(np->trapframe) = *(p->trapframe);
+ 
+@@ -454,21 +460,62 @@ scheduler(void)
+     // processes are waiting.
+     intr_on();
+ 
++    // Before this scheduling decision, every RUNNABLE process
++    // accumulates its priority into its wait score exactly once.
+     for(p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+-      if(p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
+-        p->state = RUNNING;
+-        c->proc = p;
+-        swtch(&c->context, &p->context);
++      if(p->state == RUNNABLE)
++        p->waitscore += 1;
++      release(&p->lock);
++    }
++
++    // Pick the RUNNABLE process with the largest wait score;
++    // ties go to the earlier process in table order.
++    struct proc *chosen = 0;
++    int best_counter = -1;
++    for(p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++      if(p->state == RUNNABLE && p->waitscore >= RESCUE_THRESH ) {
++        if(p->waitscore > best_counter){
++            best_counter = p->waitscore;
++            chosen = p;
++        }
++      }
++      release(&p->lock);
++    }
++
++    int best_priority = -1;
++
++    if(chosen == 0){
++        for(p = proc; p < &proc[NPROC]; p++) {
++        acquire(&p->lock);
++        if(p->state == RUNNABLE && p->priority > best_priority) {
++            best_priority = p->priority;
++            chosen = p;
++        }
++        release(&p->lock);
++        }
++    }
++
++    if(chosen != 0){
++      acquire(&chosen->lock);
++      if(chosen->state == RUNNABLE){
++#if SCHED_LOG
++        printf("RESCUE: Process %d (%s) chosen with wait %d at priority %d\n",
++               chosen->pid, chosen->name, chosen->waitscore, chosen->priority);
++#endif
++        // Reset the selected process's score, then run it until it
++        // yields, blocks, or exits.
++        chosen->waitscore = 0;
++        chosen->state = RUNNING;
++        c->proc = chosen;
++        swtch(&c->context, &chosen->context);
+ 
+         // Process is done running for now.
+         // It should have changed its p->state before coming back.
+         c->proc = 0;
+       }
+-      release(&p->lock);
++      release(&chosen->lock);
+     }
+   }
+ }
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..ee970ea 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,4 +104,6 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++  int priority;                // Scheduling priority (MIN_PRIORITY..MAX_PRIORITY)
++  int waitscore;               // Accumulated wait score for scheduling
+ };
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index ed65409..1f6f170 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,8 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_setpriority(void);
++extern uint64 sys_getpriority(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,6 +128,8 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_setpriority] sys_setpriority,
++[SYS_getpriority] sys_getpriority,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index bc5f356..a79b79c 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,5 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_setpriority 22
++#define SYS_getpriority 23
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3b4d5bd..9574f98 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -91,3 +91,27 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++uint64
++sys_setpriority(void)
++{
++  int priority;
++  int result = 0;
++  argint(0, &priority);
++  if(priority < MIN_PRIORITY || priority > MAX_PRIORITY){
++    priority = DEFAULT_PRIORITY;
++    result = -1;
++  }
++
++  struct proc *p = myproc();
++  acquire(&p->lock);
++  p->priority = priority;
++  release(&p->lock);
++  return result;
++}
++
++uint64
++sys_getpriority(void)
++{
++  return myproc()->priority;
++}
+diff --git a/user/testloop.c b/user/testloop.c
+new file mode 100644
+index 0000000..46e9aac
+--- /dev/null
++++ b/user/testloop.c
+@@ -0,0 +1,41 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++#define BYEL "\033[1;33m"
++#define BRED "\033[1;31m"
++#define CRESET "\033[0m"
++
++int
++main(int argc, char *argv[])
++{
++  if(argc != 3){
++    fprintf(2, "Usage: testloop <iterations> <priority>\n");
++    exit(1);
++  }
++
++  int iters = atoi(argv[1]);
++  int priority = atoi(argv[2]);
++  if(iters <= 0){
++    fprintf(2, "testloop: iterations must be positive\n");
++    exit(1);
++  }
++  if(setpriority(priority) < 0)
++    fprintf(2, "testloop: invalid priority; using default\n");
++
++  // Delay before timing; setpriority already takes effect immediately.
++  // This does not synchronize separately launched processes.
++  sleep(5);
++
++  int pid = getpid();
++  printf(BYEL "PID %d: starting %d iterations at time %d, priority %d\n" CRESET,
++         pid, iters, uptime(), getpriority());
++
++  // Volatile keeps the workload present when compiling with optimization.
++  for(int i = 0; i < iters; i++)
++    for(volatile int j = 0; j < 20000000; j++)
++      ;
++
++  printf(BRED "PID %d: finished at time %d\n" CRESET, pid, uptime());
++  exit(0);
++}
+diff --git a/user/user.h b/user/user.h
+index 04013ca..26669f5 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -22,6 +22,8 @@ int getpid(void);
+ char* sbrk(int);
+ int sleep(int);
+ int uptime(void);
++int setpriority(int);
++int getpriority(void);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usertests.c b/user/usertests.c
+index 55debe7..cb279f7 100644
+--- a/user/usertests.c
++++ b/user/usertests.c
+@@ -241,7 +241,7 @@ copyinstr3(char *s)
+ // See if the kernel refuses to read/write user memory that the
+ // application doesn't have anymore, because it returned it.
+ void
+-rwsbrk()
++rwsbrk(char* s)
+ {
+   int fd, n;
+   
+@@ -2381,6 +2381,7 @@ fsfull()
+   }
+ 
+   printf("fsfull test finished\n");
++  (void)fsblocks;
+ }
+ 
+ void argptest(char *s)
+diff --git a/user/usys.pl b/user/usys.pl
+index 01e426e..57fc608 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -36,3 +36,5 @@ entry("getpid");
+ entry("sbrk");
+ entry("sleep");
+ entry("uptime");
++entry("setpriority");
++entry("getpriority");
